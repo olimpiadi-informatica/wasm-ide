@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use common::config::WorkerConfig;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{contest_api::ContestConfig, i18n::Locale, settings::StoredSettings};
 
@@ -81,7 +81,7 @@ pub struct Workspace {
 
 pub type WorkspaceDir = HashMap<String, Content>;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Content {
     String(String),

@@ -5,6 +5,7 @@ use web_sys::{DragEvent, FileList, HtmlInputElement, KeyboardEvent};
 
 use crate::{
     backend,
+    config::{Content, WorkspaceDir},
     editor::{Editor, EditorController, LSRecv, LSSend},
     i18n::*,
     settings::KeyboardMode,
@@ -57,6 +58,95 @@ impl EditorDirController {
 
     pub fn files_revision(&self) -> Signal<u64> {
         self.files_revision.into()
+    }
+
+    pub fn bump_files_revision(&self) {
+        self.files_revision.update(|revision| *revision += 1);
+    }
+
+    pub async fn read_all_files(&self) -> anyhow::Result<WorkspaceDir> {
+        self.wait_sync().await;
+        let dir_path = self
+            .dir
+            .get_untracked()
+            .ok_or_else(|| anyhow::anyhow!("No active workspace"))?;
+        let dir = common::opfs::open_dir(&dir_path, true).await;
+        let mut names = dir.list_entries().await;
+        names.sort();
+        let mut files = WorkspaceDir::new();
+        for name in names {
+            let bytes = dir.open_file(&name, false).await.read().await;
+            files.insert(name, Content::from(bytes));
+        }
+        Ok(files)
+    }
+
+    pub async fn write_files(
+        &self,
+        files: &WorkspaceDir,
+        replace: bool,
+        open_file: Option<&str>,
+    ) -> anyhow::Result<()> {
+        for filename in files.keys() {
+            anyhow::ensure!(valid_filename(filename), "Invalid filename: {filename:?}");
+        }
+        if let Some(target) = open_file {
+            anyhow::ensure!(valid_filename(target), "Invalid filename: {target:?}");
+        }
+
+        self.wait_sync().await;
+        let dir_path = self
+            .dir
+            .get_untracked()
+            .ok_or_else(|| anyhow::anyhow!("No active workspace"))?;
+        let dir = common::opfs::open_dir(&dir_path, true).await;
+        let mut active_file = self.editor_ctrl.filename.get_untracked();
+
+        if replace {
+            for existing in dir.list_entries().await {
+                if !files.contains_key(&existing) {
+                    dir.remove_entry(&existing, true).await;
+                    let existing_path = format!("{dir_path}/{existing}");
+                    if active_file.as_deref() == Some(&existing_path) {
+                        self.editor_ctrl.filename.set(None);
+                        active_file = None;
+                    }
+                }
+            }
+        }
+
+        let mut overwritten_active = None;
+        for (name, content) in files {
+            let bytes = content.as_bytes();
+            dir.open_file(name, true).await.write(bytes).await;
+            let file_path = format!("{dir_path}/{name}");
+            if active_file.as_deref() == Some(&file_path)
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                overwritten_active = Some(text.to_owned());
+            }
+        }
+
+        if let Some(target) = open_file {
+            let entries = dir.list_entries().await;
+            anyhow::ensure!(
+                entries.iter().any(|entry| entry == target),
+                "File not found: {target}"
+            );
+            let target_path = format!("{dir_path}/{target}");
+            if active_file.as_deref() == Some(&target_path) {
+                if let Some(text) = overwritten_active {
+                    self.set_text(&text);
+                }
+            } else {
+                self.editor_ctrl.filename.set(Some(target_path));
+            }
+        } else if let Some(text) = overwritten_active {
+            self.set_text(&text);
+        }
+
+        self.bump_files_revision();
+        Ok(())
     }
 }
 
@@ -857,6 +947,6 @@ pub fn EditorDir(
     }
 }
 
-fn valid_filename(name: &str) -> bool {
+pub(crate) fn valid_filename(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
 }

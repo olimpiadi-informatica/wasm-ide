@@ -207,7 +207,7 @@ impl ContestAPI for Terry {
         ))
         .await?;
         Ok(SubmitStatus {
-            score: sub.score,
+            score: Some(sub.score),
             message,
         })
     }
