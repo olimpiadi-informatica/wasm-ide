@@ -53,7 +53,7 @@ pub struct Task {
 
 #[derive(Debug, Clone)]
 pub struct SubmitStatus {
-    pub score: f64,
+    pub score: Option<f64>,
     pub message: Option<String>,
 }
 

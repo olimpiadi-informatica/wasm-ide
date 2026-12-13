@@ -28,6 +28,7 @@ mod contest_api;
 mod editor;
 mod editor_dir;
 mod editor_view;
+mod embed;
 mod enum_select;
 mod output;
 mod settings;
@@ -36,18 +37,20 @@ mod util;
 mod workspace;
 
 use crate::backend::{JsBackend, RemoteBackend, WorkerBackend};
-use crate::config::Config;
+use crate::config::{Config, WorkspaceDir};
 use crate::contest_api::{ContestPhase, ContestStatus, SubmitStatus, format_countdown};
 use crate::editor_dir::{EditorDirController, select_best_code_file};
 use crate::editor_view::EditorView;
+use crate::embed::{EmbedInit, EmbedUiState, HostMessage, IdeMessage};
 use crate::enum_select::EnumSelect;
 use crate::i18n::*;
 use crate::settings::{InputMode, Settings, SettingsProvider, use_settings};
 use crate::status_view::StatusView;
 use crate::util::{Icon, check_response, get_input_mode};
 use crate::workspace::{
-    WorkspaceConfig, WorkspaceSelector, ensure_contest_workspaces, ensure_default_workspace,
-    get_saved_workspace, primary_extension_for_lang, set_saved_workspace,
+    DEFAULT_WORKSPACE, WorkspaceConfig, WorkspaceSelector, ensure_contest_workspaces,
+    ensure_default_workspace, ensure_or_update_workspace, get_saved_workspace,
+    primary_extension_for_lang, root_dir, set_saved_workspace, workspace_path,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -126,9 +129,11 @@ fn handle_message(
     state: RwSignal<RunState>,
     fetching_compiler_progress: RwSignal<FetchingCompilerProgress>,
     ls_message_chan: &UnboundedSender<WorkerLSResponse>,
+    workspace: RwSignal<Option<String>>,
+    language: Memo<String>,
 ) -> Result<()> {
     match msg {
-        WorkerResponse::Execution(msg) => handle_exec_message(msg, state)?,
+        WorkerResponse::Execution(msg) => handle_exec_message(msg, state, workspace, language)?,
         WorkerResponse::LS(msg) => handle_ls_message(msg, state, ls_message_chan)?,
         WorkerResponse::FetchingCompiler(name, progress) => {
             fetching_compiler_progress.update(|x| {
@@ -144,53 +149,93 @@ fn handle_message(
     Ok(())
 }
 
-fn handle_exec_message(msg: WorkerExecResponse, state: RwSignal<RunState>) -> Result<()> {
-    let mut state = state.write();
+fn handle_exec_message(
+    msg: WorkerExecResponse,
+    state: RwSignal<RunState>,
+    workspace: RwSignal<Option<String>>,
+    language: Memo<String>,
+) -> Result<()> {
+    let finished_event = {
+        let mut state = state.write();
 
-    if let StateSubmit::Submitting(Some(proxy)) = &state.submit {
-        proxy(WorkerResponse::Execution(msg));
-        return Ok(());
-    }
-
-    match (msg, &mut state.exec) {
-        (WorkerExecResponse::Status(new), StateExec::Processing { status, .. }) => {
-            *status = Some(new);
+        if let StateSubmit::Submitting(Some(proxy)) = &state.submit {
+            proxy(WorkerResponse::Execution(msg));
+            return Ok(());
         }
 
-        (
-            WorkerExecResponse::CompilationMessageChunk(chunk),
-            StateExec::Processing { outcome, .. },
-        ) => {
-            outcome.compile_stderr.extend_from_slice(&chunk);
-        }
-        (WorkerExecResponse::StdoutChunk(chunk), StateExec::Processing { outcome, .. }) => {
-            outcome.stdout.extend_from_slice(&chunk);
-        }
-        (WorkerExecResponse::StderrChunk(chunk), StateExec::Processing { outcome, .. }) => {
-            outcome.stderr.extend_from_slice(&chunk);
-        }
+        match (msg, &mut state.exec) {
+            (WorkerExecResponse::Status(new), StateExec::Processing { status, .. }) => {
+                *status = Some(new);
+                None
+            }
 
-        (WorkerExecResponse::Success, StateExec::Processing { outcome, .. }) => {
-            state.exec = StateExec::Complete {
-                outcome: std::mem::take(outcome),
-                error: None,
-            };
-        }
+            (
+                WorkerExecResponse::CompilationMessageChunk(chunk),
+                StateExec::Processing { outcome, .. },
+            ) => {
+                outcome.compile_stderr.extend_from_slice(&chunk);
+                None
+            }
+            (WorkerExecResponse::StdoutChunk(chunk), StateExec::Processing { outcome, .. }) => {
+                outcome.stdout.extend_from_slice(&chunk);
+                None
+            }
+            (WorkerExecResponse::StderrChunk(chunk), StateExec::Processing { outcome, .. }) => {
+                outcome.stderr.extend_from_slice(&chunk);
+                None
+            }
 
-        (WorkerExecResponse::Error(s), StateExec::Processing { outcome, .. }) => {
-            state.exec = StateExec::Complete {
-                outcome: std::mem::take(outcome),
-                error: Some(s),
-            };
-        }
+            (WorkerExecResponse::Success, StateExec::Processing { outcome, .. }) => {
+                let done = std::mem::take(outcome);
+                let ev = IdeMessage::RunFinished {
+                    workspace: workspace.get_untracked(),
+                    language: language.get_untracked(),
+                    ok: true,
+                    error: None,
+                    stdout: String::from_utf8_lossy(&done.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&done.stderr).into_owned(),
+                    compile_stderr: String::from_utf8_lossy(&done.compile_stderr).into_owned(),
+                };
+                state.exec = StateExec::Complete {
+                    outcome: done,
+                    error: None,
+                };
+                Some(ev)
+            }
 
-        (msg, _) => {
-            warn!(
-                "unexpected msg & state combination: {msg:?} {:?}",
-                state.exec
-            );
+            (WorkerExecResponse::Error(s), StateExec::Processing { outcome, .. }) => {
+                let done = std::mem::take(outcome);
+                let ev = IdeMessage::RunFinished {
+                    workspace: workspace.get_untracked(),
+                    language: language.get_untracked(),
+                    ok: false,
+                    error: Some(s.clone()),
+                    stdout: String::from_utf8_lossy(&done.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&done.stderr).into_owned(),
+                    compile_stderr: String::from_utf8_lossy(&done.compile_stderr).into_owned(),
+                };
+                state.exec = StateExec::Complete {
+                    outcome: done,
+                    error: Some(s),
+                };
+                Some(ev)
+            }
+
+            (msg, _) => {
+                warn!(
+                    "unexpected msg & state combination: {msg:?} {:?}",
+                    state.exec
+                );
+                None
+            }
         }
     };
+
+    if let Some(ev) = finished_event
+        && embed::is_framed()
+    {
+        embed::post(&ev);
+    }
 
     Ok(())
 }
@@ -324,9 +369,33 @@ fn resolve_execution_files(
     (primary_file, filtered_files)
 }
 
+async fn read_execution_files(
+    ws: &str,
+    open_file: Option<&str>,
+    lng: &str,
+) -> (Option<String>, Option<String>, Vec<(String, Vec<u8>)>) {
+    let task = WorkspaceConfig::load(ws)
+        .await
+        .ok()
+        .and_then(|cfg| cfg.task);
+    let mut raw_files = Vec::new();
+    let dir = common::opfs::open_dir(&workspace_path(ws, "code"), false).await;
+    for name in dir.list_entries().await {
+        let content = dir.open_file(&name, false).await.read().await;
+        raw_files.push((name, content));
+    }
+    let (primary_file, filtered_files) =
+        resolve_execution_files(lng, task.as_deref(), open_file, raw_files);
+    (task, primary_file, filtered_files)
+}
+
 #[component]
-fn App(initial_workspace: Option<String>) -> impl IntoView {
+fn App(initial_workspace: Option<String>, embed_ui_init: Option<EmbedUiState>) -> impl IntoView {
     let i18n = use_i18n();
+    let app_config = expect_context::<Config>();
+    let initial_ui = embed_ui_init.unwrap_or_default();
+    let show_statement = RwSignal::new(initial_ui.show_statement);
+    let embed_ui = RwSignal::new(initial_ui);
 
     let state = RwSignal::new(RunState {
         exec: StateExec::Ready,
@@ -349,11 +418,6 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
         default_language,
         ..
     } = settings;
-
-    backend::set_callback(Arc::new({
-        let ls_sender = ls_sender.clone();
-        move |msg| handle_message(msg, state, fetching_compiler_progress, &ls_sender).unwrap()
-    }));
 
     let workspace = RwSignal::new(initial_workspace);
     let workspaces_revision = RwSignal::new(0u64);
@@ -448,6 +512,14 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
         }
     });
 
+    let effective_task_score = Signal::derive(move || {
+        embed_ui
+            .get()
+            .score
+            .map(|s| (s.current, s.max))
+            .or_else(|| task_score.get().flatten())
+    });
+
     let effective_contest_phase = Memo::new(move |_| {
         let now = now_ms.get();
         contest_status
@@ -467,8 +539,12 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
             api.statement_url(&task, &locale).await.ok().flatten()
         }
     });
-    let statement_url_signal = Signal::derive(move || statement_url.get().flatten());
-    let show_statement = RwSignal::new(false);
+    let statement_url_signal = Signal::derive(move || {
+        embed_ui
+            .get()
+            .statement_url
+            .or_else(|| statement_url.get().flatten())
+    });
     Effect::new(move |_| {
         if statement_url_signal.get().is_none() {
             show_statement.set(false);
@@ -476,7 +552,7 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
     });
 
     {
-        let app_config = expect_context::<Config>();
+        let app_config = app_config.clone();
         Effect::new(move |prev: Option<Option<(bool, ContestPhase)>>| {
             let current = effective_contest_phase.get();
             if let Some(Some((_, prev_phase))) = prev
@@ -504,7 +580,7 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
                         }
                         workspaces_revision.update(|r| *r += 1);
                         if workspace.get_untracked().is_none() {
-                            let ws_dir = common::opfs::open_dir("workspace", true).await;
+                            let ws_dir = common::opfs::open_dir(&root_dir(), true).await;
                             let mut entries = ws_dir.list_entries().await;
                             entries.sort();
                             let chosen = get_saved_workspace()
@@ -530,14 +606,14 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
         workspace
             .read()
             .as_ref()
-            .map(|ws| format!("workspace/{ws}/code"))
+            .map(|ws| workspace_path(ws, "code"))
     }));
 
     let stdin = EditorDirController::new(Signal::derive(move || {
         workspace
             .read()
             .as_ref()
-            .map(|ws| format!("workspace/{ws}/stdin"))
+            .map(|ws| workspace_path(ws, "stdin"))
     }));
 
     let language = Memo::new(move |old| {
@@ -559,6 +635,21 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
             .or(old.cloned())
             .unwrap_or_else(|| "C++".to_owned())
     });
+
+    backend::set_callback(Arc::new({
+        let ls_sender = ls_sender.clone();
+        move |msg| {
+            handle_message(
+                msg,
+                state,
+                fetching_compiler_progress,
+                &ls_sender,
+                workspace,
+                language,
+            )
+            .unwrap()
+        }
+    }));
 
     // TODO(virv): remove this
     let send_worker_message = move |msg: WorkerRequest| {
@@ -652,32 +743,28 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
                 InputMode::Batch => (Some(input.into_bytes()), None),
             };
 
-            let task_name = WorkspaceConfig::load(&ws)
-                .await
-                .ok()
-                .and_then(|cfg| cfg.task);
-            let mut raw_files = Vec::new();
-            let dir = common::opfs::open_dir(&format!("workspace/{ws}/code"), false).await;
-            for name in dir.list_entries().await {
-                let file = dir.open_file(&name, false).await;
-                let content = file.read().await;
-                raw_files.push((name, content));
-            }
-
             let lng = language.get_untracked();
-            let (primary_file, filtered_files) = resolve_execution_files(
-                &lng,
-                task_name.as_deref(),
-                open_file.as_deref(),
-                raw_files,
-            );
+            let (_, primary_file, filtered_files) =
+                read_execution_files(&ws, open_file.as_deref(), &lng).await;
             let Some(primary_file) = primary_file else {
+                let err_msg = format!("No source file found for {lng}");
                 state.update(|s| {
                     s.exec = StateExec::Complete {
                         outcome: Outcome::default(),
-                        error: Some(format!("No source file found for {lng}")),
+                        error: Some(err_msg.clone()),
                     };
                 });
+                if embed::is_framed() {
+                    embed::post(&IdeMessage::RunFinished {
+                        workspace: Some(ws),
+                        language: lng,
+                        ok: false,
+                        error: Some(err_msg),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        compile_stderr: String::new(),
+                    });
+                }
                 return;
             };
             let files = filtered_files
@@ -705,7 +792,7 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
         });
     });
 
-    let do_stop = move |_| {
+    let stop_execution = move || {
         match &mut state.write().exec {
             StateExec::Processing { stopping, .. } => {
                 *stopping = true;
@@ -718,26 +805,45 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
         info!("Stopping execution");
         send_worker_message(WorkerExecRequest::Cancel.into());
     };
+    let do_stop = move |_| stop_execution();
+
+    let show_submit_btn = Signal::derive(move || {
+        let ui = embed_ui.get();
+        ui.show_submit
+            .unwrap_or_else(|| ui.handle_submit || contest_api::get().is_some())
+    });
 
     let disable_submit = Memo::new(move |_| {
+        let ui = embed_ui.get();
         state.with(|s| matches!(s.submit, StateSubmit::Submitting(_)) || s.is_running())
             || workspace.get().is_none()
             || code.open_filename().get().is_none()
-            || workspace_config
-                .get()
-                .map(|cfg| cfg.and_then(|cfg| cfg.task).is_none())
-                .unwrap_or(false)
-            || effective_contest_phase
-                .get()
-                .is_some_and(|(logged_in, phase)| !logged_in || phase != ContestPhase::Running)
+            || ui.submit_disabled
+            || (!ui.handle_submit
+                && (workspace_config
+                    .get()
+                    .map(|cfg| cfg.and_then(|cfg| cfg.task).is_none())
+                    .unwrap_or(false)
+                    || effective_contest_phase
+                        .get()
+                        .is_some_and(|(logged_in, phase)| {
+                            !logged_in || phase != ContestPhase::Running
+                        })))
     });
 
-    let submit_title = Signal::derive(move || match effective_contest_phase.get() {
-        Some((false, _)) => t_string!(i18n, contest_not_logged_in).to_string(),
-        Some((true, ContestPhase::NotStarted)) => t_string!(i18n, contest_not_started).to_string(),
-        Some((true, ContestPhase::Ended)) => t_string!(i18n, contest_ended).to_string(),
-        Some((true, ContestPhase::NotOpen)) => t_string!(i18n, contest_not_open).to_string(),
-        _ => t_string!(i18n, submit).to_string(),
+    let submit_title = Signal::derive(move || {
+        if embed_ui.get().handle_submit {
+            return t_string!(i18n, submit).to_string();
+        }
+        match effective_contest_phase.get() {
+            Some((false, _)) => t_string!(i18n, contest_not_logged_in).to_string(),
+            Some((true, ContestPhase::NotStarted)) => {
+                t_string!(i18n, contest_not_started).to_string()
+            }
+            Some((true, ContestPhase::Ended)) => t_string!(i18n, contest_ended).to_string(),
+            Some((true, ContestPhase::NotOpen)) => t_string!(i18n, contest_not_open).to_string(),
+            _ => t_string!(i18n, submit).to_string(),
+        }
     });
 
     let app_owner = Owner::current();
@@ -750,39 +856,20 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
             .open_filename()
             .get_untracked()
             .and_then(|p| p.split('/').next_back().map(ToOwned::to_owned));
-        let Some(api) = contest_api::get() else {
+        let host_submit = embed_ui.get_untracked().handle_submit;
+        if !host_submit && contest_api::get().is_none() {
             warn!("asked to submit without contest api");
             return;
-        };
+        }
         state.update(|s| {
             s.submit = StateSubmit::Submitting(None);
         });
 
         let fut = async move {
             code.wait_sync().await;
-
-            let Ok(config) = WorkspaceConfig::load(&ws).await else {
-                state.update(|s| {
-                    s.submit = StateSubmit::Error("Failed to load workspace config".into())
-                });
-                return;
-            };
-
-            let mut raw_files = Vec::new();
-            let dir = common::opfs::open_dir(&format!("workspace/{ws}/code"), false).await;
-            for name in dir.list_entries().await {
-                let file = dir.open_file(&name, false).await;
-                let content = file.read().await;
-                raw_files.push((name, content));
-            }
-
             let lng = language.get_untracked();
-            let (primary_file, files) = resolve_execution_files(
-                &lng,
-                config.task.as_deref(),
-                open_file.as_deref(),
-                raw_files,
-            );
+            let (task, primary_file, files) =
+                read_execution_files(&ws, open_file.as_deref(), &lng).await;
             let Some(primary_file) = primary_file else {
                 state.update(|s| {
                     s.submit = StateSubmit::Error(format!("No source file found for {lng}"))
@@ -790,16 +877,30 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
                 return;
             };
 
-            let res = api
-                .submit(
-                    config
-                        .task
-                        .as_deref()
-                        .expect("submit without connected task"),
-                    &lng,
-                    &primary_file,
-                    files,
-                )
+            if host_submit {
+                let files_map: WorkspaceDir = files
+                    .into_iter()
+                    .map(|(name, bytes)| (name, bytes.into()))
+                    .collect();
+                embed::post(&IdeMessage::Submit {
+                    workspace: ws,
+                    task,
+                    language: lng,
+                    primary_file,
+                    files: files_map,
+                });
+                return;
+            }
+
+            let Some(task) = task else {
+                state.update(|s| {
+                    s.submit = StateSubmit::Error("Submit without connected task".into())
+                });
+                return;
+            };
+            let res = contest_api::get()
+                .unwrap()
+                .submit(&task, &lng, &primary_file, files)
                 .await;
             state.update(|s| {
                 s.submit = match res.as_ref() {
@@ -820,6 +921,197 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
             spawn_local_scoped(fut);
         }
     });
+
+    if embed::is_framed() {
+        let app_config = app_config.clone();
+        let _ = use_event_listener(use_window(), leptos::ev::message, move |ev| {
+            let Some(res) = embed::accept_event(&ev) else {
+                return;
+            };
+            let msg = match res {
+                Ok(msg) => msg,
+                Err(err) => {
+                    embed::post_error(err);
+                    return;
+                }
+            };
+            match msg {
+                HostMessage::Init { .. } => embed::post_error("IDE is already initialized"),
+                HostMessage::SetFiles {
+                    files,
+                    stdin: stdin_files,
+                    replace,
+                    open_file,
+                } => {
+                    spawn_local(async move {
+                        if let Some(ref f) = files
+                            && let Err(err) =
+                                code.write_files(f, replace, open_file.as_deref()).await
+                        {
+                            embed::post_error(err.to_string());
+                            return;
+                        }
+                        if let Some(ref s) = stdin_files {
+                            let stdin_open = if files.is_none() {
+                                open_file.as_deref()
+                            } else {
+                                None
+                            };
+                            if let Err(err) = stdin.write_files(s, replace, stdin_open).await {
+                                embed::post_error(err.to_string());
+                            }
+                        }
+                    });
+                }
+                HostMessage::GetFiles => {
+                    let ws = workspace.get_untracked();
+                    let lng = language.get_untracked();
+                    let open_file = code
+                        .open_filename()
+                        .get_untracked()
+                        .and_then(|p| p.split('/').next_back().map(ToOwned::to_owned));
+                    spawn_local(async move {
+                        let (files, stdin_files) = futures_util::future::try_join(
+                            code.read_all_files(),
+                            stdin.read_all_files(),
+                        )
+                        .await
+                        .unwrap_or_default();
+                        let primary_file = match &ws {
+                            Some(ws) => {
+                                read_execution_files(ws, open_file.as_deref(), &lng).await.1
+                            }
+                            None => None,
+                        };
+                        embed::post(&IdeMessage::Files {
+                            workspace: ws,
+                            language: lng,
+                            primary_file,
+                            open_file,
+                            files,
+                            stdin: stdin_files,
+                        });
+                    });
+                }
+                HostMessage::SetWorkspace {
+                    name,
+                    language: lang_opt,
+                    files,
+                    stdin: stdin_files,
+                    overwrite_files,
+                } => {
+                    if let Some(ref lang) = lang_opt
+                        && !backend::languages().iter().any(|l| &l.name == lang)
+                    {
+                        embed::post_error(format!("Unsupported language: {lang}"));
+                        return;
+                    }
+                    let fallback_lang = settings
+                        .default_language
+                        .get_untracked()
+                        .or_else(|| app_config.default_language.clone())
+                        .or_else(|| backend::languages().first().map(|l| l.name.clone()))
+                        .unwrap_or_else(|| "C++".to_owned());
+                    let app_config = app_config.clone();
+                    spawn_local(async move {
+                        let is_active = workspace.get_untracked().as_deref() == Some(name.as_str());
+                        let res = ensure_or_update_workspace(
+                            &app_config,
+                            &name,
+                            lang_opt.as_deref(),
+                            (!is_active || !overwrite_files)
+                                .then_some(files.as_ref())
+                                .flatten(),
+                            (!is_active || !overwrite_files)
+                                .then_some(stdin_files.as_ref())
+                                .flatten(),
+                            !is_active && overwrite_files,
+                            &fallback_lang,
+                        )
+                        .await;
+                        if let Err(err) = res {
+                            embed::post_error(err.to_string());
+                            return;
+                        }
+                        if is_active && overwrite_files {
+                            if let Some(ref f) = files
+                                && let Err(err) = code.write_files(f, true, None).await
+                            {
+                                embed::post_error(err.to_string());
+                                return;
+                            }
+                            if let Some(ref s) = stdin_files
+                                && let Err(err) = stdin.write_files(s, true, None).await
+                            {
+                                embed::post_error(err.to_string());
+                                return;
+                            }
+                        }
+                        if is_active {
+                            if lang_opt.is_some() {
+                                workspace_config_raw.refetch();
+                            }
+                        } else {
+                            workspace.set(Some(name));
+                        }
+                        workspaces_revision.update(|r| *r += 1);
+                    });
+                }
+                HostMessage::SetUi { ui } => {
+                    let stmt_patched = ui.contains_key("show_statement");
+                    let mut err = None;
+                    embed_ui.update(|state| {
+                        err = state.apply_patch(serde_json::Value::Object(ui)).err();
+                    });
+                    if let Some(err) = err {
+                        embed::post_error(err.to_string());
+                    } else if stmt_patched {
+                        show_statement.set(embed_ui.with_untracked(|u| u.show_statement));
+                    }
+                }
+                HostMessage::Run => {
+                    if disable_start.get_untracked() {
+                        embed::post_error("Cannot start execution right now");
+                    } else {
+                        do_run.run(());
+                    }
+                }
+                HostMessage::Stop => {
+                    if disable_stop.get_untracked() {
+                        embed::post_error("No execution is running");
+                    } else {
+                        stop_execution();
+                    }
+                }
+                HostMessage::SubmitResult {
+                    ok,
+                    score,
+                    message,
+                    error,
+                } => {
+                    state.update(|s| {
+                        s.submit = if ok {
+                            if score.is_some() || message.is_some() {
+                                StateSubmit::Complete(SubmitStatus { score, message })
+                            } else {
+                                StateSubmit::Ready
+                            }
+                        } else {
+                            StateSubmit::Error(
+                                error.unwrap_or_else(|| "Submission failed".to_owned()),
+                            )
+                        };
+                    });
+                }
+            }
+        });
+
+        embed::post(&IdeMessage::Ready {
+            workspace: workspace.get_untracked(),
+            language: language.get_untracked(),
+            languages: backend::languages().into_iter().map(|l| l.name).collect(),
+        });
+    }
 
     let exec_stage_label = Signal::derive(move || match &state.read().exec {
         StateExec::Processing { stopping: true, .. } => {
@@ -842,15 +1134,19 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
 
     let navbar = view! {
         <div class="flex flex-wrap items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-1.5 bg-base-100 border-b border-base-300 min-h-12 shrink-0">
-            <Settings />
-            <WorkspaceSelector
-                active=workspace
-                active_language=language
-                readonly=is_running
-                workspaces_revision=workspaces_revision
-                contest_ready=contest_ready
-            />
-            <ShowLet some=move || task_score.get().flatten() let:((score, max_score))>
+            <Show when=move || embed_ui.get().show_settings>
+                <Settings />
+            </Show>
+            <Show when=move || embed_ui.get().show_workspace_selector>
+                <WorkspaceSelector
+                    active=workspace
+                    active_language=language
+                    readonly=is_running
+                    workspaces_revision=workspaces_revision
+                    contest_ready=contest_ready
+                />
+            </Show>
+            <ShowLet some=move || effective_task_score.get() let:((score, max_score))>
                 <div class="hidden sm:flex items-center gap-2.5 px-3 py-1 bg-base-200/80 border border-base-300 rounded-lg">
                     <div class="flex flex-col leading-none">
                         <span class="uppercase font-semibold text-[10px] tracking-wider text-base-content/60">
@@ -927,7 +1223,7 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
                     {t!(i18n, run)}
                 </button>
             </Show>
-            <Show when=move || contest_api::get().is_some()>
+            <Show when=move || show_submit_btn.get()>
                 <button
                     type="button"
                     class="btn btn-info btn-sm gap-1.5 min-w-0 sm:min-w-24"
@@ -1139,7 +1435,7 @@ async fn initialize_initial_workspaces(config: &Config, default_lang: &str) -> O
             warn!("Failed to auto-init contest workspaces: {err:?}");
         }
     } else {
-        let ws_dir = common::opfs::open_dir("workspace", true).await;
+        let ws_dir = common::opfs::open_dir(&root_dir(), true).await;
         if ws_dir.list_entries().await.is_empty() {
             let ext = primary_extension_for_lang(default_lang);
             let default_ws = config.local_workspace(default_lang, &ext);
@@ -1147,7 +1443,7 @@ async fn initialize_initial_workspaces(config: &Config, default_lang: &str) -> O
         }
     }
 
-    let ws_dir = common::opfs::open_dir("workspace", true).await;
+    let ws_dir = common::opfs::open_dir(&root_dir(), true).await;
     let mut entries = ws_dir.list_entries().await;
     entries.sort();
     let saved = get_saved_workspace();
@@ -1256,12 +1552,49 @@ fn ChooseDefaultLanguageView(on_complete: Callback<Option<String>>) -> impl Into
 }
 
 #[component]
-fn WorkspaceBootstrap() -> impl IntoView {
+fn WorkspaceBootstrap(embed_init: Option<EmbedInit>) -> impl IntoView {
     let config = expect_context::<Config>();
     let settings = use_settings();
     let ready_workspace = RwSignal::new(None::<Option<String>>);
+    let embed_ui = StoredValue::new(embed_init.as_ref().map(|i| i.ui.clone()));
 
-    if let Some(lang) = settings.default_language.get_untracked() {
+    let has_ws_init = embed_init.as_ref().is_some_and(|i| {
+        i.workspace.is_some() || i.files.is_some() || i.stdin.is_some() || i.language.is_some()
+    });
+
+    if let Some(init) = embed_init
+        && has_ws_init
+    {
+        let ws_name = init
+            .workspace
+            .unwrap_or_else(|| DEFAULT_WORKSPACE.to_owned());
+        let fallback_lang = init
+            .language
+            .clone()
+            .or_else(|| settings.default_language.get_untracked())
+            .or_else(|| config.default_language.clone())
+            .or_else(|| backend::languages().first().map(|l| l.name.clone()))
+            .unwrap_or_else(|| "C++".to_owned());
+        let config = config.clone();
+        spawn_local(async move {
+            if let Err(err) = ensure_or_update_workspace(
+                &config,
+                &ws_name,
+                init.language.as_deref(),
+                init.files.as_ref(),
+                init.stdin.as_ref(),
+                init.overwrite_files,
+                &fallback_lang,
+            )
+            .await
+            {
+                embed::post_error(err.to_string());
+                ready_workspace.set(Some(None));
+            } else {
+                ready_workspace.set(Some(Some(ws_name)));
+            }
+        });
+    } else if let Some(lang) = settings.default_language.get_untracked() {
         let config = config.clone();
         spawn_local(async move {
             let initial_ws = initialize_initial_workspaces(&config, &lang).await;
@@ -1270,8 +1603,13 @@ fn WorkspaceBootstrap() -> impl IntoView {
     }
 
     move || match ready_workspace.get() {
-        Some(initial_ws) => view! { <App initial_workspace=initial_ws /> }.into_any(),
-        None if settings.default_language.get().is_some() => view! { <LoadingView /> }.into_any(),
+        Some(initial_ws) => {
+            view! { <App initial_workspace=initial_ws embed_ui_init=embed_ui.get_value() /> }
+                .into_any()
+        }
+        None if has_ws_init || settings.default_language.get().is_some() => {
+            view! { <LoadingView /> }.into_any()
+        }
         None => view! {
             <ChooseDefaultLanguageView on_complete=Callback::new(move |initial_ws| {
                 ready_workspace.set(Some(initial_ws));
@@ -1285,45 +1623,77 @@ fn WorkspaceBootstrap() -> impl IntoView {
 fn ConfigAndBackendProvider() -> impl IntoView {
     let i18n = use_i18n();
     let config = LocalResource::new(|| async {
-        let config = async {
+        let res = async {
             let res = Request::get("config.json")
                 .send()
                 .await
                 .context("Failed to fetch config.json")?;
             check_response(&res, "Failed to load config.json").await?;
-            let config: Config = res.json().await.context("Failed to parse config.json")?;
+            let base_json: serde_json::Value =
+                res.json().await.context("Failed to parse config.json")?;
+            let base_config: Config =
+                serde_json::from_value(base_json.clone()).context("Invalid config.json")?;
+            base_config.validate()?;
 
-            config.validate()?;
+            let embed_init = if embed::is_framed() && embed::has_embed_query_param() {
+                Some(embed::wait_for_init(&base_json).await)
+            } else {
+                None
+            };
+            let config = embed_init
+                .as_ref()
+                .map(|i| i.config.clone())
+                .unwrap_or(base_config);
 
-            backend::register_backend(WorkerBackend::new().await);
-            backend::register_backend(JsBackend::new().await);
-            if let Some(remote_eval) = &config.remote_eval {
-                let backend = RemoteBackend::new(remote_eval.clone())
-                    .await
-                    .with_context(|| {
-                        format!("Failed to initialize remote backend at {remote_eval}")
-                    })?;
-                backend::register_backend(backend);
+            let init_res = async {
+                if let Some(init) = &embed_init {
+                    workspace::init_namespace(init.namespace.clone())?;
+                }
+                backend::register_backend(WorkerBackend::new().await);
+                backend::register_backend(JsBackend::new().await);
+                if let Some(remote_eval) = &config.remote_eval {
+                    let backend =
+                        RemoteBackend::new(remote_eval.clone())
+                            .await
+                            .with_context(|| {
+                                format!("Failed to initialize remote backend at {remote_eval}")
+                            })?;
+                    backend::register_backend(backend);
+                }
+
+                if let Some(lang) = &config.default_language {
+                    anyhow::ensure!(
+                        backend::languages().iter().any(|l| &l.name == lang),
+                        "Unsupported default_language in config.json: {lang}"
+                    );
+                }
+                if let Some(lang) = embed_init.as_ref().and_then(|i| i.language.as_deref()) {
+                    anyhow::ensure!(
+                        backend::languages().iter().any(|l| l.name == lang),
+                        "Unsupported language in embed init: {lang}"
+                    );
+                }
+                contest_api::init(config.contest.as_ref()).await;
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+
+            if let Err(err) = init_res {
+                if embed_init.is_some() {
+                    embed::post_error(err.to_string());
+                }
+                return Err(err);
             }
 
-            if let Some(lang) = &config.default_language {
-                anyhow::ensure!(
-                    backend::languages().iter().any(|l| &l.name == lang),
-                    "Unsupported default_language in config.json: {lang}"
-                );
-            }
-
-            contest_api::init(config.contest.as_ref()).await;
-
-            Ok::<_, anyhow::Error>(config)
+            Ok::<_, anyhow::Error>((config, embed_init))
         }
         .await;
 
-        config.map_err(|err| format!("{err:?}"))
+        res.map_err(|err| format!("{err:?}"))
     });
 
     move || match config.get() {
-        Some(Ok(config)) => {
+        Some(Ok((config, embed_init))) => {
             if let Some(title) = &config.title {
                 gloo_utils::document().set_title(title);
             }
@@ -1340,7 +1710,7 @@ fn ConfigAndBackendProvider() -> impl IntoView {
                     initial_locale=initial_locale
                     cookie_name=LOCALE_COOKIE
                 >
-                    <WorkspaceBootstrap />
+                    <WorkspaceBootstrap embed_init=embed_init />
                 </I18nSubContextProvider>
             }
             .into_any()

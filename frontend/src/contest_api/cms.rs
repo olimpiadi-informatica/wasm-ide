@@ -149,20 +149,20 @@ impl ContestAPI for Cms {
             match submission.status {
                 api::STATUS_COMPILATION_FAILED => {
                     break SubmitStatus {
-                        score: 0.0,
+                        score: Some(0.0),
                         message: Some(submission.status_text),
                     };
                 }
                 api::STATUS_SCORED => {
                     break SubmitStatus {
-                        score: submission.public_score.unwrap_or(0.0),
+                        score: Some(submission.public_score.unwrap_or(0.0)),
                         message: None,
                     };
                 }
                 _ => {
                     if let Some(score) = submission.public_score {
                         break SubmitStatus {
-                            score,
+                            score: Some(score),
                             message: None,
                         };
                     }

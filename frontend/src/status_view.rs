@@ -79,7 +79,13 @@ pub fn StatusView(
                             <Icon attr:class="w-3.5 h-3.5" icon=icondata::IoClose />
                         </button>
                     </div>
-                    <p class="font-mono font-medium">{t!(i18n, submission_score, score = score)}</p>
+                    {score.map(|score| {
+                        view! {
+                            <p class="font-mono font-medium">
+                                {t!(i18n, submission_score, score = score)}
+                            </p>
+                        }
+                    })}
                     {message.map(|msg| {
                         view! {
                             <pre class="text-xs bg-base-100/20 p-2 rounded overflow-auto max-h-40 whitespace-pre-wrap">
