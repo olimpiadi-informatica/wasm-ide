@@ -15,13 +15,13 @@ icondata = "0.7.0"
 serde_json = "1.0.149"
 serde = "1.0.228"
 wasm-bindgen = "0.2.100"
-leptos-use = "0.18.3"
+leptos-use = "0.19.2"
 gloo-timers = { version = "0.4.0", features = ["futures"] }
 leptos_i18n = "0.6.2"
 tracing = { version = "0.1.44" }
 js-sys = "0.3.82"
 send_wrapper = "0.6.0"
-strum = { version = "0.27.2", features = ["derive"] }
+strum = { version = "0.28.0", features = ["derive"] }
 futures-util = "0.3.31"
 gloo-net = "0.7.0"
 gloo-utils = "0.3.0"
