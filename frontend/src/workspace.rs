@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use futures_util::future::join_all;
 use gloo_timers::future::TimeoutFuture;
@@ -11,11 +12,43 @@ use tracing::warn;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::SubmitEvent;
 
-use crate::config::{Config, Workspace};
+use crate::config::{Config, Workspace, WorkspaceDir};
+use crate::editor_dir::valid_filename;
 use crate::i18n::*;
 use crate::settings::use_settings;
 use crate::util::Icon;
 use crate::{backend, contest_api};
+
+static NAMESPACE: OnceLock<Option<String>> = OnceLock::new();
+
+pub fn init_namespace(namespace: Option<String>) -> anyhow::Result<()> {
+    if let Some(ref ns) = namespace {
+        anyhow::ensure!(
+            valid_workspace_name(ns),
+            "Invalid workspace namespace: {ns:?}"
+        );
+    }
+    let _ = NAMESPACE.set(namespace);
+    Ok(())
+}
+
+pub fn root_dir() -> String {
+    match NAMESPACE.get().and_then(|ns| ns.as_deref()) {
+        None => "workspace".to_owned(),
+        Some(ns) => format!("namespaces/{ns}/workspace"),
+    }
+}
+
+pub fn workspace_path(name: &str, subpath: &str) -> String {
+    format!("{}/{name}/{subpath}", root_dir())
+}
+
+fn active_workspace_key() -> String {
+    match NAMESPACE.get().and_then(|ns| ns.as_deref()) {
+        None => "wasm_ide_active_workspace".to_owned(),
+        Some(ns) => format!("wasm_ide_active_workspace:{ns}"),
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
@@ -28,9 +61,15 @@ pub struct WorkspaceConfig {
 impl WorkspaceConfig {
     pub async fn load(name: &str) -> anyhow::Result<Self> {
         let config_file =
-            common::opfs::open_file(&format!("workspace/{name}/config.json"), false).await;
+            common::opfs::open_file(&workspace_path(name, "config.json"), false).await;
         let config = config_file.read().await;
         Ok(serde_json::from_slice(&config)?)
+    }
+
+    pub async fn save(&self, name: &str) {
+        let config = serde_json::to_vec(self).unwrap();
+        let config_file = common::opfs::open_file(&workspace_path(name, "config.json"), true).await;
+        config_file.write(&config).await;
     }
 }
 
@@ -45,23 +84,21 @@ pub fn primary_extension_for_lang(lang: &str) -> String {
 }
 
 async fn initialize_workspace(name: &str, workspace: &Workspace, config: &WorkspaceConfig) {
+    let code_dir = workspace_path(name, "code");
     for (filename, content) in &workspace.code {
-        let code =
-            common::opfs::open_file(&format!("workspace/{name}/code/{filename}"), true).await;
+        let code = common::opfs::open_file(&format!("{code_dir}/{filename}"), true).await;
         code.write(content.as_bytes()).await;
     }
+    let stdin_dir = workspace_path(name, "stdin");
     for (filename, content) in &workspace.stdin {
-        let stdin =
-            common::opfs::open_file(&format!("workspace/{name}/stdin/{filename}"), true).await;
+        let stdin = common::opfs::open_file(&format!("{stdin_dir}/{filename}"), true).await;
         stdin.write(content.as_bytes()).await;
     }
-    let config = serde_json::to_vec(config).unwrap();
-    let config_file = common::opfs::open_file(&format!("workspace/{name}/config.json"), true).await;
-    config_file.write(&config).await;
+    config.save(name).await;
 }
 
 pub async fn ensure_default_workspace(default_workspace: &Workspace, language: &str) {
-    let workspace_dir = common::opfs::open_dir("workspace", true).await;
+    let workspace_dir = common::opfs::open_dir(&root_dir(), true).await;
     if workspace_dir.contains_dir(DEFAULT_WORKSPACE).await {
         return;
     }
@@ -74,13 +111,11 @@ pub async fn ensure_default_workspace(default_workspace: &Workspace, language: &
     initialize_workspace(DEFAULT_WORKSPACE, default_workspace, &config).await;
 }
 
-const ACTIVE_WORKSPACE_KEY: &str = "wasm_ide_active_workspace";
-
 pub fn get_saved_workspace() -> Option<String> {
     window()
         .local_storage()
         .expect("failed to get localStorage")?
-        .get_item(ACTIVE_WORKSPACE_KEY)
+        .get_item(&active_workspace_key())
         .expect("failed to read active workspace")
 }
 
@@ -91,9 +126,10 @@ pub fn set_saved_workspace(ws: Option<&str>) {
     else {
         return;
     };
+    let key = active_workspace_key();
     match ws {
-        Some(ws) => storage.set_item(ACTIVE_WORKSPACE_KEY, ws),
-        None => storage.remove_item(ACTIVE_WORKSPACE_KEY),
+        Some(ws) => storage.set_item(&key, ws),
+        None => storage.remove_item(&key),
     }
     .expect("failed to update active workspace");
 }
@@ -116,7 +152,7 @@ pub async fn ensure_contest_workspaces(
     config: &Config,
     language: &str,
 ) -> anyhow::Result<()> {
-    let workspace_dir = common::opfs::open_dir("workspace", true).await;
+    let workspace_dir = common::opfs::open_dir(&root_dir(), true).await;
     let tasks = api.list_tasks().await?;
     let futures = tasks.iter().map(|task| async {
         let task_id = &task.id;
@@ -149,6 +185,72 @@ pub async fn ensure_contest_workspaces(
     Ok(())
 }
 
+pub(crate) async fn ensure_or_update_workspace(
+    app_config: &Config,
+    name: &str,
+    language: Option<&str>,
+    files: Option<&WorkspaceDir>,
+    stdin: Option<&WorkspaceDir>,
+    overwrite_files: bool,
+    fallback_language: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        valid_workspace_name(name),
+        "Invalid workspace name: {name:?}"
+    );
+    for filename in files.into_iter().chain(stdin).flat_map(|d| d.keys()) {
+        anyhow::ensure!(valid_filename(filename), "Invalid filename: {filename:?}");
+    }
+
+    let root = common::opfs::open_dir(&root_dir(), true).await;
+    if !root.contains_dir(name).await {
+        let lang = language.unwrap_or(fallback_language);
+        let mut ws = Workspace {
+            code: files.cloned().unwrap_or_default(),
+            stdin: stdin.cloned().unwrap_or_default(),
+        };
+        fill_missing_from_default(&mut ws, app_config, lang);
+        let config = WorkspaceConfig {
+            task: None,
+            language: lang.to_owned(),
+            automatic: false,
+        };
+        initialize_workspace(name, &ws, &config).await;
+        return Ok(());
+    }
+
+    if let Some(lang) = language {
+        let mut cfg = WorkspaceConfig::load(name)
+            .await
+            .unwrap_or(WorkspaceConfig {
+                task: None,
+                language: lang.to_owned(),
+                automatic: false,
+            });
+        cfg.language = lang.to_owned();
+        cfg.save(name).await;
+    }
+
+    if overwrite_files {
+        for (subpath, dir_files) in [("code", files), ("stdin", stdin)] {
+            if let Some(dir_files) = dir_files {
+                let dir = common::opfs::open_dir(&workspace_path(name, subpath), true).await;
+                for existing in dir.list_entries().await {
+                    dir.remove_entry(&existing, true).await;
+                }
+                for (filename, content) in dir_files {
+                    dir.open_file(filename, true)
+                        .await
+                        .write(content.as_bytes())
+                        .await;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum CreateWorkspaceError {
     EmptyName,
@@ -156,7 +258,7 @@ enum CreateWorkspaceError {
     NameTaken,
 }
 
-fn valid_workspace_name(name: &str) -> bool {
+pub(crate) fn valid_workspace_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
 }
 
@@ -214,7 +316,7 @@ pub fn WorkspaceSelector(
 
     let refresh_workspaces = move || {
         spawn_local(async move {
-            let dir = common::opfs::open_dir("workspace", true).await;
+            let dir = common::opfs::open_dir(&root_dir(), true).await;
             let mut entries = dir.list_entries().await;
             entries.sort();
 
@@ -239,7 +341,7 @@ pub fn WorkspaceSelector(
                 let mut lang = cfg.map(|c| c.language).unwrap_or_default();
                 if lang.is_empty() {
                     let code_dir =
-                        common::opfs::open_dir(&format!("workspace/{name}/code"), true).await;
+                        common::opfs::open_dir(&workspace_path(&name, "code"), true).await;
                     let code_entries = code_dir.list_entries().await;
                     let langs = backend::languages();
                     lang = code_entries
@@ -540,7 +642,7 @@ fn WorkspaceEntry(
         });
         let remove_name = remove_name.clone();
         spawn_local(async move {
-            let dir = common::opfs::open_dir("workspace", true).await;
+            let dir = common::opfs::open_dir(&root_dir(), true).await;
             dir.remove_entry(&remove_name, true).await;
         });
     };

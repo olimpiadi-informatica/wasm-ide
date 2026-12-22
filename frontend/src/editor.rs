@@ -102,16 +102,14 @@ impl EditorController {
         self.cm6
             .read_untracked()
             .as_ref()
-            .expect("CM6 not initialized")
-            .get_text()
+            .map(CM6Editor::get_text)
+            .unwrap_or_default()
     }
 
     pub fn set_text(&self, text: &str) {
-        self.cm6
-            .read_untracked()
-            .as_ref()
-            .expect("CM6 not initialized")
-            .set_text(text)
+        if let Some(cm6) = self.cm6.read_untracked().as_ref() {
+            cm6.set_text(text);
+        }
     }
 }
 

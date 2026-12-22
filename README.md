@@ -98,6 +98,65 @@ Contest configuration is internally tagged. For CMS:
 For Terry, use `"type": "terry"` with the appropriate endpoint. Only one
 contest system can be configured at a time.
 
+## Embedding in an iframe
+
+`wasm-ide` can be embedded in a same-origin `<iframe>` and controlled via
+`window.postMessage` (allowing one deployment to serve multiple contests).
+The host page must serve the same `Cross-Origin-Embedder-Policy: require-corp`
+and `Cross-Origin-Opener-Policy: same-origin` headers.
+
+- **Handshake mode (`?embed=1`)**: `wasm-ide` posts `{ "type": "embed_ready" }`
+  and waits for `init` before registering remote backends, initializing contest
+  integration, or mounting the editor.
+- **Runtime-only mode**: when framed without `?embed=1`, `wasm-ide` boots from
+  `config.json`, posts `{ "type": "ready", ... }`, and accepts runtime commands.
+
+```js
+window.addEventListener("message", (event) => {
+  if (event.origin !== window.location.origin || event.source !== iframe.contentWindow) return;
+  const msg = event.data;
+  if (msg.type === "embed_ready") {
+    iframe.contentWindow.postMessage({
+      type: "init",
+      namespace: "contest-2026",
+      workspace: "task-a",
+      language: "C++",
+      files: { "main.cpp": "#include <iostream>\nint main() { std::cout << 42; }\n" },
+      stdin: { "input.txt": "" },
+      overwrite_files: true,
+      ui: { handle_submit: true, show_workspace_selector: false, score: { current: 0, max: 100 } }
+    }, window.location.origin);
+  } else if (msg.type === "submit") {
+    // Forward msg.files / msg.primary_file / msg.language to your grader, then:
+    iframe.contentWindow.postMessage({
+      type: "submit_result",
+      ok: true,
+      score: 100,
+      message: "Accepted"
+    }, window.location.origin);
+  }
+});
+```
+
+### Messages
+
+**Parent → Iframe**:
+- `init`: `{ config?, namespace?, workspace?, language?, files?, stdin?, overwrite_files?, ui? }`
+- `set_files`: `{ files?, stdin?, replace?, open_file? }`
+- `get_files`
+- `set_workspace`: `{ name, language?, files?, stdin?, overwrite_files? }`
+- `set_ui`: `{ show_workspace_selector?, show_settings?, show_submit?, handle_submit?, submit_disabled?, score?, statement_url?, show_statement? }`
+- `run` / `stop`
+- `submit_result`: `{ ok, score?, message?, error? }`
+
+**Iframe → Parent**:
+- `embed_ready`
+- `ready`: `{ workspace, language, languages }`
+- `files`: `{ workspace, language, primary_file, open_file, files, stdin }`
+- `run_finished`: `{ workspace, language, ok, error, stdout, stderr, compile_stderr }`
+- `submit`: `{ workspace, task, language, primary_file, files }`
+- `error`: `{ message }`
+
 ## Evaluation backends
 
 By default, wasm-ide compiles and runs C, C++, Python, Rust, Java, and
