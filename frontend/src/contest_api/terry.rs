@@ -22,7 +22,9 @@ pub struct Terry {
 
 impl Terry {
     pub fn new(path: String) -> Self {
-        Self { path }
+        Self {
+            path: path.trim().trim_end_matches('/').to_owned(),
+        }
     }
 }
 

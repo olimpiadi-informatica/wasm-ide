@@ -17,7 +17,9 @@ pub struct Cms {
 
 impl Cms {
     pub fn new(path: String) -> Self {
-        Self { path }
+        Self {
+            path: path.trim().trim_end_matches('/').to_owned(),
+        }
     }
 
     async fn task_info(&self, task: &str) -> Result<api::TaskListEntry> {
