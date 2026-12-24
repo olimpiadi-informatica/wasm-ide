@@ -455,7 +455,7 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
             .map(|status| (status.logged_in, status.effective_phase(now)))
     });
 
-    let statement_url = LocalResource::new(move || {
+    let statement = LocalResource::new(move || {
         let workspace_config = workspace_config.get();
         let _ = workspaces_revision.get();
         let _ = effective_contest_phase.get();
@@ -464,13 +464,13 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
             let config = workspace_config.flatten()?;
             let task = config.task?;
             let api = contest_api::get()?;
-            api.statement_url(&task, &locale).await.ok().flatten()
+            api.statement(&task, &locale).await.ok().flatten()
         }
     });
-    let statement_url_signal = Signal::derive(move || statement_url.get().flatten());
+    let statement_signal = Signal::derive(move || statement.get().flatten());
     let show_statement = RwSignal::new(false);
     Effect::new(move |_| {
-        if statement_url_signal.get().is_none() {
+        if statement_signal.get().is_none() {
             show_statement.set(false);
         }
     });
@@ -874,7 +874,7 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
                 </div>
             </ShowLet>
             <ContestTimeBadge status=contest_status now_ms=now_ms />
-            <Show when=move || statement_url_signal.get().is_some()>
+            <Show when=move || statement_signal.get().is_some()>
                 <button
                     type="button"
                     class=move || {
@@ -973,7 +973,7 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
                 input_readonly=disable_input_editor
                 disable_additional_input=disable_stop
                 state=state
-                statement_url=statement_url_signal
+                statement=statement_signal
                 show_statement=show_statement
             />
         </div>

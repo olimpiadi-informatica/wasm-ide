@@ -58,6 +58,19 @@ pub struct SubmitStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementKind {
+    Pdf,
+    #[allow(dead_code)]
+    Html,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Statement {
+    pub url: String,
+    pub kind: StatementKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContestPhase {
     NotStarted,
     Running,
@@ -177,11 +190,11 @@ pub trait ContestAPI {
     /// `task` is an identifier returned by [`ContestAPI::list_tasks`].
     async fn task_score(&self, task: &str) -> Result<(f64, f64)>;
 
-    /// Returns a URL to the task's PDF statement, or `None` if no PDF statement is available.
+    /// Returns the task's statement, or `None` if no statement is available.
     ///
     /// `task` is an identifier returned by [`ContestAPI::list_tasks`], and `locale` is the active
     /// UI language code (e.g. `"en"`, `"it"`).
-    async fn statement_url(&self, task: &str, locale: &str) -> Result<Option<String>>;
+    async fn statement(&self, task: &str, locale: &str) -> Result<Option<Statement>>;
 
     /// Submits the current workspace and waits until a result is available.
     ///

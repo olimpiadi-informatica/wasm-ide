@@ -8,6 +8,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 
 use crate::RunState;
+use crate::contest_api::{Statement, StatementKind};
 use crate::editor::LSRecv;
 use crate::editor_dir::{EditorDir, EditorDirController, EditorDirKind};
 use crate::i18n::{t_string, use_i18n};
@@ -35,7 +36,7 @@ pub fn EditorView(
     #[prop(into)] input_readonly: Signal<bool>,
     #[prop(into)] disable_additional_input: Signal<bool>,
     state: RwSignal<RunState>,
-    #[prop(into)] statement_url: Signal<Option<String>>,
+    #[prop(into)] statement: Signal<Option<Statement>>,
     show_statement: RwSignal<bool>,
 ) -> impl IntoView {
     let settings = use_settings();
@@ -140,7 +141,7 @@ pub fn EditorView(
     });
 
     Effect::new(move |_| {
-        if statement_url.get().is_none() && mobile_pane.get_untracked() == MobilePane::Statement {
+        if statement.get().is_none() && mobile_pane.get_untracked() == MobilePane::Statement {
             mobile_pane.set(MobilePane::Code);
         }
     });
@@ -190,7 +191,7 @@ pub fn EditorView(
         <div class="flex flex-col flex-1 min-h-0 w-full overflow-hidden">
             <Show when=move || is_mobile.get()>
                 <div class=move || {
-                    if statement_url.get().is_some() {
+                    if statement.get().is_some() {
                         "grid grid-cols-4 gap-1 p-1 bg-base-200 border-b border-base-300 shrink-0"
                     } else {
                         "grid grid-cols-3 gap-1 p-1 bg-base-200 border-b border-base-300 shrink-0"
@@ -199,7 +200,7 @@ pub fn EditorView(
                     {mobile_tab_btn(MobilePane::Code, ViewFn::from(move || t!(i18n, code)))}
                     {mobile_tab_btn(MobilePane::Input, ViewFn::from(move || t!(i18n, input)))}
                     {mobile_tab_btn(MobilePane::Output, ViewFn::from(move || t!(i18n, output)))}
-                    <Show when=move || statement_url.get().is_some()>
+                    <Show when=move || statement.get().is_some()>
                         {mobile_tab_btn(
                             MobilePane::Statement,
                             ViewFn::from(move || t!(i18n, statement)),
@@ -210,7 +211,7 @@ pub fn EditorView(
             <div class="flex flex-row flex-1 min-h-0 w-full overflow-hidden">
                 <ShowLet
                     some=move || {
-                        statement_url.get().filter(|_| {
+                        statement.get().filter(|_| {
                             if is_mobile.get() {
                                 mobile_pane.get() == MobilePane::Statement
                             } else {
@@ -218,7 +219,7 @@ pub fn EditorView(
                             }
                         })
                     }
-                    let:url
+                    let:stmt
                 >
                     <div class=move || {
                         if is_mobile.get() {
@@ -234,7 +235,7 @@ pub fn EditorView(
                             </span>
                             <div class="flex items-center gap-1">
                                 <a
-                                    href=url.clone()
+                                    href=stmt.url.clone()
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     class="btn btn-xs btn-ghost gap-1"
@@ -251,7 +252,7 @@ pub fn EditorView(
                                 </button>
                             </div>
                         </div>
-                        <StatementIframe url=url.clone() />
+                        <StatementIframe statement=stmt.clone() />
                     </div>
                 </ShowLet>
                 <div class=move || {
@@ -390,7 +391,25 @@ pub fn EditorView(
 }
 
 #[component]
-fn StatementIframe(url: String) -> impl IntoView {
+fn StatementIframe(statement: Statement) -> impl IntoView {
+    match statement.kind {
+        StatementKind::Html => {
+            let i18n = use_i18n();
+            view! {
+                <iframe
+                    class="w-full flex-1 min-h-0 border-0 bg-white"
+                    src=statement.url
+                    title=move || t_string!(i18n, statement).to_string()
+                />
+            }
+            .into_any()
+        }
+        StatementKind::Pdf => view! { <PdfStatementIframe url=statement.url /> }.into_any(),
+    }
+}
+
+#[component]
+fn PdfStatementIframe(url: String) -> impl IntoView {
     let i18n = use_i18n();
     let blob_url_store = StoredValue::new(None::<String>);
     on_cleanup(move || {

@@ -13,7 +13,7 @@ use send_wrapper::SendWrapper;
 use crate::{
     RunState, StateSubmit, backend,
     config::Workspace,
-    contest_api::{ContestAPI, ContestStatus, SubmitStatus, Task},
+    contest_api::{ContestAPI, ContestStatus, Statement, StatementKind, SubmitStatus, Task},
 };
 
 pub struct Terry {
@@ -94,11 +94,14 @@ impl ContestAPI for Terry {
         Ok((score, max_score))
     }
 
-    async fn statement_url(&self, task: &str, _locale: &str) -> Result<Option<String>> {
+    async fn statement(&self, task: &str, _locale: &str) -> Result<Option<Statement>> {
         for filename in [format!("{task}.pdf"), "statement.pdf".to_owned()] {
             let url = format!("{}/statements/{task}/{filename}", self.path);
             if SendWrapper::new(api::head_ok(&url)).await {
-                return Ok(Some(url));
+                return Ok(Some(Statement {
+                    url,
+                    kind: StatementKind::Pdf,
+                }));
             }
         }
         Ok(None)

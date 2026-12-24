@@ -7,7 +7,7 @@ use send_wrapper::SendWrapper;
 use crate::{
     backend,
     config::{Workspace, WorkspaceDir},
-    contest_api::{ContestAPI, ContestStatus, SubmitStatus, Task},
+    contest_api::{ContestAPI, ContestStatus, Statement, StatementKind, SubmitStatus, Task},
 };
 
 pub struct Cms {
@@ -108,11 +108,14 @@ impl ContestAPI for Cms {
         ))
     }
 
-    async fn statement_url(&self, task: &str, locale: &str) -> Result<Option<String>> {
+    async fn statement(&self, task: &str, locale: &str) -> Result<Option<Statement>> {
         let task_info = self.task_info(task).await?;
         Ok(
             select_statement_lang(&task_info.statements, &task_info.primary_statements, locale)
-                .map(|lang_code| build_statement_url(&self.path, task, lang_code)),
+                .map(|lang_code| Statement {
+                    url: build_statement_url(&self.path, task, lang_code),
+                    kind: StatementKind::Pdf,
+                }),
         )
     }
 
