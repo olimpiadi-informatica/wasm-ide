@@ -456,21 +456,29 @@ fn App(initial_workspace: Option<String>) -> impl IntoView {
     });
 
     let statement = LocalResource::new(move || {
+        let workspace = workspace.get();
         let workspace_config = workspace_config.get();
         let _ = workspaces_revision.get();
         let _ = effective_contest_phase.get();
         let locale = i18n.get_locale().as_str().to_owned();
         async move {
-            let config = workspace_config.flatten()?;
-            let task = config.task?;
-            let api = contest_api::get()?;
-            api.statement(&task, &locale).await.ok().flatten()
+            let Some(_ws) = workspace else {
+                return Some(None);
+            };
+            let config = workspace_config?;
+            let Some(task) = config.and_then(|c| c.task) else {
+                return Some(None);
+            };
+            let Some(api) = contest_api::get() else {
+                return Some(None);
+            };
+            Some(api.statement(&task, &locale).await.ok().flatten())
         }
     });
-    let statement_signal = Signal::derive(move || statement.get().flatten());
+    let statement_signal = Signal::derive(move || statement.get().flatten().flatten());
     let show_statement = RwSignal::new(false);
     Effect::new(move |_| {
-        if statement_signal.get().is_none() {
+        if matches!(statement.get(), Some(Some(None))) {
             show_statement.set(false);
         }
     });
