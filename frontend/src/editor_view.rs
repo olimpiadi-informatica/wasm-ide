@@ -41,6 +41,7 @@ pub fn EditorView(
 ) -> impl IntoView {
     let settings = use_settings();
     let SettingsProvider {
+        statement_width_percent,
         editor_width_percent,
         input_height_percent,
         keyboard_mode,
@@ -105,10 +106,12 @@ pub fn EditorView(
         }
     };
 
+    let is_resizing_statement = RwSignal::new(false);
     let is_resizing_col = RwSignal::new(false);
     let is_resizing_row = RwSignal::new(false);
 
     let stop_resize = move || {
+        is_resizing_statement.set(false);
         is_resizing_col.set(false);
         is_resizing_row.set(false);
     };
@@ -127,6 +130,8 @@ pub fn EditorView(
 
     let UseMouseReturn { x, y, .. } = use_mouse();
     let UseWindowSizeReturn { width, .. } = use_window_size();
+    let container_ref = NodeRef::<leptos::html::Div>::new();
+    let editor_area_ref = NodeRef::<leptos::html::Div>::new();
     let right_col_ref = NodeRef::<leptos::html::Div>::new();
     let is_mobile = Memo::new(move |_| width.get() < 768.0);
     let mobile_pane = RwSignal::new(MobilePane::Code);
@@ -147,9 +152,23 @@ pub fn EditorView(
     });
 
     Effect::new(move || {
-        if is_resizing_col.get() {
-            let perc = x.get() / width.get() * 100.0;
-            settings.set_editor_width(perc as f32);
+        if is_resizing_statement.get()
+            && let Some(container) = container_ref.get_untracked()
+        {
+            let rect = container.get_bounding_client_rect();
+            if rect.width() > 0.0 {
+                let perc = (x.get() - rect.left()) / rect.width() * 100.0;
+                settings.set_statement_width(perc as f32);
+            }
+        }
+        if is_resizing_col.get()
+            && let Some(area) = editor_area_ref.get_untracked()
+        {
+            let rect = area.get_bounding_client_rect();
+            if rect.width() > 0.0 {
+                let perc = (x.get() - rect.left()) / rect.width() * 100.0;
+                settings.set_editor_width(perc as f32);
+            }
         }
         if is_resizing_row.get()
             && let Some(right_col) = right_col_ref.get_untracked()
@@ -185,7 +204,7 @@ pub fn EditorView(
 
     view! {
         <div
-            class:covers-page-col=is_resizing_col
+            class:covers-page-col=move || is_resizing_col.get() || is_resizing_statement.get()
             class:covers-page-row=is_resizing_row
         />
         <div class="flex flex-col flex-1 min-h-0 w-full overflow-hidden">
@@ -208,7 +227,7 @@ pub fn EditorView(
                     </Show>
                 </div>
             </Show>
-            <div class="flex flex-row flex-1 min-h-0 w-full overflow-hidden">
+            <div node_ref=container_ref class="flex flex-row flex-1 min-h-0 w-full overflow-hidden">
                 <ShowLet
                     some=move || {
                         statement.get().filter(|_| {
@@ -221,13 +240,22 @@ pub fn EditorView(
                     }
                     let:stmt
                 >
-                    <div class=move || {
-                        if is_mobile.get() {
-                            "flex-1 h-full min-h-0 min-w-0 flex flex-col bg-base-100"
-                        } else {
-                            "w-[40%] min-w-80 max-w-[50%] h-full min-h-0 shrink-0 border-r border-base-300 flex flex-col bg-base-100"
+                    <div
+                        class=move || {
+                            if is_mobile.get() {
+                                "flex-1 h-full min-h-0 min-w-0 flex flex-col bg-base-100"
+                            } else {
+                                "min-w-64 h-full min-h-0 shrink-0 flex flex-col bg-base-100"
+                            }
                         }
-                    }>
+                        style:width=move || {
+                            if is_mobile.get() {
+                                String::new()
+                            } else {
+                                format!("calc({}% - 3px)", statement_width_percent.get())
+                            }
+                        }
+                    >
                         <div class="flex items-center justify-between gap-2 px-3 py-1.5 bg-base-200 border-b border-base-300 shrink-0">
                             <span class="font-semibold text-xs flex items-center gap-1.5">
                                 <Icon attr:class="w-3.5 h-3.5 text-primary" icon=icondata::BiBookOpenRegular />
@@ -254,14 +282,34 @@ pub fn EditorView(
                         </div>
                         <StatementIframe statement=stmt.clone() />
                     </div>
+                    <div
+                        class=move || {
+                            if is_mobile.get() {
+                                "hidden"
+                            } else {
+                                "w-1.5 cursor-col-resize bg-base-300 hover:bg-primary active:bg-primary transition-colors shrink-0 select-none"
+                            }
+                        }
+                        on:mousedown=move |e| {
+                            is_resizing_statement.set(true);
+                            e.prevent_default();
+                        }
+                        on:touchstart=move |e| {
+                            is_resizing_statement.set(true);
+                            e.prevent_default();
+                        }
+                    />
                 </ShowLet>
-                <div class=move || {
-                    if is_mobile.get() && mobile_pane.get() == MobilePane::Statement {
-                        "hidden"
-                    } else {
-                        "flex flex-row flex-1 min-w-0 h-full min-h-0 overflow-hidden"
+                <div
+                    node_ref=editor_area_ref
+                    class=move || {
+                        if is_mobile.get() && mobile_pane.get() == MobilePane::Statement {
+                            "hidden"
+                        } else {
+                            "flex flex-row flex-1 min-w-0 h-full min-h-0 overflow-hidden"
+                        }
                     }
-                }>
+                >
                 <div
                     class=move || {
                         if is_mobile.get() {

@@ -160,6 +160,10 @@ impl DisplayLocalized for InputMode {
     }
 }
 
+const fn default_statement_width_percent() -> f32 {
+    40.0
+}
+
 const fn default_input_height_percent() -> f32 {
     50.0
 }
@@ -177,6 +181,8 @@ pub(crate) struct StoredSettings {
     #[serde(default = "default_tab_size")]
     pub(crate) tab_size: u8,
     persist_storage: bool,
+    #[serde(default = "default_statement_width_percent")]
+    statement_width_percent: f32,
     editor_width_percent: f32,
     #[serde(default = "default_input_height_percent")]
     input_height_percent: f32,
@@ -193,6 +199,7 @@ impl Default for StoredSettings {
             input_mode: InputMode::Batch,
             tab_size: default_tab_size(),
             persist_storage: false,
+            statement_width_percent: default_statement_width_percent(),
             editor_width_percent: 65.0,
             input_height_percent: default_input_height_percent(),
             mem_limit: None,
@@ -207,6 +214,7 @@ pub struct SettingsProvider {
     write: WriteSignal<StoredSettings>,
     read: Signal<StoredSettings>,
     pub theme: Signal<Theme>,
+    pub statement_width_percent: Signal<f32>,
     pub editor_width_percent: Signal<f32>,
     pub input_height_percent: Signal<f32>,
     pub keyboard_mode: Signal<KeyboardMode>,
@@ -257,6 +265,7 @@ impl SettingsProvider {
             write,
             read,
             theme: theme.into(),
+            statement_width_percent: Memo::new(move |_| read.get().statement_width_percent).into(),
             editor_width_percent: Memo::new(move |_| read.get().editor_width_percent).into(),
             input_height_percent: Memo::new(move |_| read.get().input_height_percent).into(),
             keyboard_mode: Memo::new(move |_| read.get().keyboard_mode).into(),
@@ -266,6 +275,12 @@ impl SettingsProvider {
             mem_limit: Memo::new(move |_| read.get().mem_limit).into(),
             time_limit: Memo::new(move |_| read.get().time_limit).into(),
             default_language: default_language.into(),
+        });
+    }
+
+    pub fn set_statement_width(self, val: f32) {
+        self.write.update(|v| {
+            v.statement_width_percent = val.clamp(MIN_STATEMENT_WIDTH, MAX_STATEMENT_WIDTH);
         });
     }
 
@@ -302,6 +317,8 @@ pub fn use_settings() -> SettingsProvider {
     expect_context()
 }
 
+pub const MIN_STATEMENT_WIDTH: f32 = 20.0;
+pub const MAX_STATEMENT_WIDTH: f32 = 70.0;
 pub const MIN_EDITOR_WIDTH: f32 = 30.0;
 pub const MAX_EDITOR_WIDTH: f32 = 80.0;
 pub const MIN_INPUT_HEIGHT: f32 = 20.0;
